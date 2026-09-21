@@ -1,2 +1,8 @@
 /target
 /tinyvm
+/vmlinuz-virt
+/initramfs-virt
+/modloop-virt
+/busybox-initramfs.cpio.gz
+/alpine-initramfs.cpio.gz
+/alpine-minirootfs-*.tar.gz

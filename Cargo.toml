@@ -7,4 +7,6 @@ edition = "2024"
 anyhow = "1.0.104"
 kvm-bindings = "0.14.1"
 kvm-ioctls = "0.25.0"
+libc = "0.2.189"
+linux-loader = { version = "0.14.0", features = ["bzimage"] }
 vm-memory = { version = "0.18.0", features = ["backend-mmap"] }
