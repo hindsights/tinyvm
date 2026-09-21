@@ -1,0 +1,10 @@
+[package]
+name = "tinyvm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+kvm-bindings = "0.14.1"
+kvm-ioctls = "0.25.0"
+vm-memory = { version = "0.18.0", features = ["backend-mmap"] }
