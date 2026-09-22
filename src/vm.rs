@@ -16,6 +16,7 @@ use linux_loader::loader::{BzImage, KernelLoader, load_cmdline};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::uart::Uart;
+use crate::virtio::{MMIO_BASE, MMIO_GSI, MMIO_SIZE, VirtioBlk};
 
 const RAM_SIZE: usize = 256 << 20; // 256 MiB
 
@@ -32,7 +33,7 @@ const KERNEL_LOAD_ADDR: u64 = 0x0100_0000;
 // The legacy 64-bit entry point is 0x200 bytes into the loaded image.
 const KERNEL_ENTRY_OFFSET: u64 = 0x200;
 
-const CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 rdinit=/init panic=-1";
+const CMDLINE: &str = "console=ttyS0 earlycon=uart,io,0x3f8 panic=-1";
 
 const SERIAL_BASE: u16 = 0x3F8;
 const SERIAL_LEN: u16 = 8;
@@ -51,11 +52,17 @@ fn is_serial(port: u16) -> bool {
     (SERIAL_BASE..SERIAL_BASE + SERIAL_LEN).contains(&port)
 }
 
+fn is_virtio_mmio(addr: u64) -> bool {
+    (MMIO_BASE..MMIO_BASE + MMIO_SIZE).contains(&addr)
+}
+
 pub struct Vm {
     _kvm: Kvm,
     vm: Arc<VmFd>,
     memory: GuestMemoryMmap,
     vcpu: VcpuFd,
+    virtio: Option<VirtioBlk>,
+    virtio_irq: bool,
 }
 
 impl Vm {
@@ -64,6 +71,12 @@ impl Vm {
         let vm = kvm.create_vm().context("failed to create VM")?;
         vm.create_irq_chip()
             .context("failed to create in-kernel irqchip")?;
+        // KVM_CREATE_IRQCHIP does not always bring up a PIT with it; the guest
+        // uses it as the periodic tick source on a legacy PC.
+        let _ = vm.create_pit2(kvm_bindings::kvm_pit_config {
+            flags: 0,
+            pad: [0; 15],
+        });
 
         let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), RAM_SIZE)])
             .context("failed to allocate guest memory")?;
@@ -91,19 +104,45 @@ impl Vm {
             .context("failed to get supported cpuid")?;
         vcpu.set_cpuid2(&cpuid).context("failed to set cpuid")?;
 
-        Ok(Vm { _kvm: kvm, vm: Arc::new(vm), memory, vcpu })
+        Ok(Vm { _kvm: kvm, vm: Arc::new(vm), memory, vcpu, virtio: None, virtio_irq: false })
     }
 
-    pub fn boot(&mut self, kernel_path: &str, initrd_path: &str) -> Result<()> {
-        let (params, entry) = self.load_kernel(kernel_path, initrd_path)?;
+    pub fn boot(
+        &mut self,
+        kernel_path: &str,
+        initrd_path: Option<&str>,
+        rootfs_path: Option<&str>,
+    ) -> Result<()> {
+        let cmdline = match rootfs_path {
+            Some(_) => format!(
+                "{CMDLINE} virtio_mmio.device=0x{MMIO_SIZE:x}@0x{MMIO_BASE:x}:{MMIO_GSI} \
+                 root=/dev/vda rw rdinit=/init"
+            ),
+            None => format!("{CMDLINE} rdinit=/init"),
+        };
+
+        let (params, entry) = self.load_kernel(kernel_path, initrd_path, &cmdline)?;
+
+        if let Some(path) = rootfs_path {
+            let file = fs::File::open(path)
+                .with_context(|| format!("failed to open rootfs {path}"))?;
+            self.virtio =
+                Some(VirtioBlk::new(file).context("failed to create virtio-blk device")?);
+        }
+
         self.write_boot_params(&params)?;
         self.setup_long_mode(entry)?;
         self.run()
     }
 
-    /// Loads the bzImage and initrd, and builds the zero page to hand to the
-    /// kernel. Returns the boot params and the 64-bit entry point.
-    fn load_kernel(&self, kernel_path: &str, initrd_path: &str) -> Result<(boot_params, u64)> {
+    /// Loads the bzImage and optional initrd, and builds the zero page to hand
+    /// to the kernel. Returns the boot params and the 64-bit entry point.
+    fn load_kernel(
+        &self,
+        kernel_path: &str,
+        initrd_path: Option<&str>,
+        cmdline_str: &str,
+    ) -> Result<(boot_params, u64)> {
         let kernel = fs::read(kernel_path)
             .with_context(|| format!("failed to read kernel {kernel_path}"))?;
         let mut image = Cursor::new(kernel);
@@ -122,14 +161,16 @@ impl Vm {
         params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
         params.alt_mem_k = (RAM_SIZE >> 10) as u32;
 
-        let initrd = fs::read(initrd_path)
-            .with_context(|| format!("failed to read initrd {initrd_path}"))?;
-        let initrd_addr = (RAM_SIZE as u64 - 0x1000 - initrd.len() as u64) & !0xfff;
-        self.memory
-            .write_slice(&initrd, GuestAddress(initrd_addr))
-            .context("failed to load initrd")?;
-        params.hdr.ramdisk_image = initrd_addr as u32;
-        params.hdr.ramdisk_size = initrd.len() as u32;
+        if let Some(initrd_path) = initrd_path {
+            let initrd = fs::read(initrd_path)
+                .with_context(|| format!("failed to read initrd {initrd_path}"))?;
+            let initrd_addr = (RAM_SIZE as u64 - 0x1000 - initrd.len() as u64) & !0xfff;
+            self.memory
+                .write_slice(&initrd, GuestAddress(initrd_addr))
+                .context("failed to load initrd")?;
+            params.hdr.ramdisk_image = initrd_addr as u32;
+            params.hdr.ramdisk_size = initrd.len() as u32;
+        }
 
         params.e820_table[0] = boot_e820_entry { addr: 0, size: 0x9fc00, r#type: E820_RAM };
         params.e820_table[1] =
@@ -144,7 +185,7 @@ impl Vm {
         params.e820_entries = 4;
 
         let mut cmdline = Cmdline::new(2048)?;
-        cmdline.insert_str(CMDLINE)?;
+        cmdline.insert_str(cmdline_str)?;
         load_cmdline(&self.memory, GuestAddress(CMDLINE_ADDR), &cmdline)
             .context("failed to write kernel command line")?;
 
@@ -298,6 +339,33 @@ impl Vm {
                 }
                 VcpuExit::IoOut(_, _) => {}
                 VcpuExit::IoIn(_, data) => data.fill(0xff),
+                VcpuExit::MmioRead(addr, data) if is_virtio_mmio(addr) => {
+                    if let Some(virtio) = self.virtio.as_mut() {
+                        let value = virtio.read(addr - MMIO_BASE, data.len());
+                        for (i, byte) in data.iter_mut().enumerate() {
+                            *byte = (value >> (8 * i)) as u8;
+                        }
+                    } else {
+                        data.fill(0xff);
+                    }
+                }
+                VcpuExit::MmioWrite(addr, data) if is_virtio_mmio(addr) => {
+                    if let Some(virtio) = self.virtio.as_mut() {
+                        let mut value = 0u64;
+                        for (i, byte) in data.iter().enumerate() {
+                            value |= (*byte as u64) << (8 * i);
+                        }
+                        virtio.write(addr - MMIO_BASE, value, &self.memory);
+                    }
+                    // Virtio uses a level-triggered interrupt: assert while the
+                    // device has an unacknowledged interrupt, deassert on ACK.
+                    let level =
+                        self.virtio.as_ref().is_some_and(|v| v.interrupt_pending());
+                    if level != self.virtio_irq {
+                        let _ = self.vm.set_irq_line(MMIO_GSI, level);
+                        self.virtio_irq = level;
+                    }
+                }
                 VcpuExit::MmioRead(_, data) => data.fill(0xff),
                 VcpuExit::MmioWrite(_, _) => {}
                 // The guest idles with HLT; just re-enter and let it wait.

@@ -6,3 +6,6 @@
 /busybox-initramfs.cpio.gz
 /alpine-initramfs.cpio.gz
 /alpine-minirootfs-*.tar.gz
+/rootfs.ext4
+/disk-initramfs.cpio.gz
+/modloop-virt
