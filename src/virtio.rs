@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::os::unix::fs::FileExt;
+use std::io::Read;
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
@@ -55,9 +55,10 @@ struct Desc {
     next: u16,
 }
 
-/// virtio-mmio block device backed by a host file.
+/// virtio-mmio block device backed by an in-memory copy of a host file.
 pub struct VirtioBlk {
-    file: File,
+    /// The whole disk image; reads and writes operate on this memory only.
+    data: Vec<u8>,
     capacity_sectors: u64,
 
     status: u32,
@@ -76,11 +77,13 @@ pub struct VirtioBlk {
 }
 
 impl VirtioBlk {
-    pub fn new(file: File) -> std::io::Result<Self> {
-        let len = file.metadata()?.len();
+    /// Loads the entire image into memory, making the device read/write.
+    pub fn from_file(mut file: File) -> std::io::Result<Self> {
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
         Ok(VirtioBlk {
-            file,
-            capacity_sectors: len / SECTOR_SIZE,
+            capacity_sectors: data.len() as u64 / SECTOR_SIZE,
+            data,
             status: 0,
             device_features_sel: 0,
             driver_features_sel: 0,
@@ -245,18 +248,24 @@ impl VirtioBlk {
             let len = d.len as usize;
             match req_type {
                 VIRTIO_BLK_T_IN => {
-                    let mut buf = vec![0u8; len];
-                    let n = self.file.read_at(&mut buf, disk_off).unwrap_or(0);
-                    buf.truncate(n);
-                    if mem.write_slice(&buf, GuestAddress(d.addr)).is_ok() {
-                        used += buf.len() as u32;
+                    let start = disk_off as usize;
+                    let end = start.saturating_add(len).min(self.data.len());
+                    if start < end {
+                        let chunk = &self.data[start..end];
+                        if mem.write_slice(chunk, GuestAddress(d.addr)).is_ok() {
+                            used += chunk.len() as u32;
+                        }
                     }
                 }
                 VIRTIO_BLK_T_OUT => {
-                    let mut buf = vec![0u8; len];
-                    if mem.read_slice(&mut buf, GuestAddress(d.addr)).is_ok()
-                        && self.file.write_at(&buf, disk_off).is_err()
-                    {
+                    let start = disk_off as usize;
+                    let end = start.saturating_add(len);
+                    if end <= self.data.len() {
+                        let mut buf = vec![0u8; len];
+                        if mem.read_slice(&mut buf, GuestAddress(d.addr)).is_ok() {
+                            self.data[start..end].copy_from_slice(&buf);
+                        }
+                    } else {
                         status = 1; // IOERR
                     }
                     used += len as u32;

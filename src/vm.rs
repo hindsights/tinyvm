@@ -127,7 +127,7 @@ impl Vm {
             let file = fs::File::open(path)
                 .with_context(|| format!("failed to open rootfs {path}"))?;
             self.virtio =
-                Some(VirtioBlk::new(file).context("failed to create virtio-blk device")?);
+                Some(VirtioBlk::from_file(file).context("failed to create virtio-blk device")?);
         }
 
         self.write_boot_params(&params)?;

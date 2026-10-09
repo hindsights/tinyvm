@@ -91,7 +91,7 @@ insmod \$MM/kernel/fs/ext4/ext4.ko
 i=0
 while [ ! -b /dev/vda ] && [ \$i -lt 100 ]; do sleep 0.1; i=\$((i + 1)); done
 mkdir -p /newroot
-mount -t ext4 -r /dev/vda /newroot
+mount -t ext4 /dev/vda /newroot
 exec switch_root /newroot /init
 EOF
 chmod 755 "$init/init"
